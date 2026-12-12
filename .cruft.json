@@ -1,0 +1,30 @@
+{
+  "template": "https://github.com/astroufsc/chimera-template",
+  "commit": "00d87cec5177cec745c9c97edc9c4df0f0fd619e",
+  "checkout": null,
+  "context": {
+    "cookiecutter": {
+      "project_name": "Commandersk",
+      "project_slug": "chimera-commandersk",
+      "package_name": "chimera_commandersk",
+      "__module_name": "commandersk",
+      "project_short_description": "Chimera plugin for Control Techniques Commander SK drives over Modbus/TCP (dome fans)",
+      "author_name": "William Schoenell",
+      "author_email": "wschoenell@gmail.com",
+      "github_username": "astroufsc",
+      "version": "0.1.0",
+      "license": "GPL-2.0-or-later",
+      "python_version": "3.13",
+      "include_instrument": "yes",
+      "include_controller": "no",
+      "__instrument_class_name": "CommanderskInstrument",
+      "__controller_class_name": "CommanderskController",
+      "__instrument_module_name": "commanderskinstrument",
+      "__controller_module_name": "commanderskcontroller",
+      "year": "2026",
+      "_template": "https://github.com/astroufsc/chimera-template",
+      "_commit": "00d87cec5177cec745c9c97edc9c4df0f0fd619e"
+    }
+  },
+  "directory": null
+}
