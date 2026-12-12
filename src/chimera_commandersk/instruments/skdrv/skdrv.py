@@ -1,299 +1,176 @@
-#! /usr/bin/env python
-# -*- coding: iso-8859-1 -*-
-# chimera - observatory automation system
-# Copyright (C) 2006-2015  P. Henrique Silva <henrique@astro.ufsc.br>
-# Copyright (C) 2015  Salvador Sergi Agati <salvadoragati@gmail.com>
-# This program is free software; you can redistribute it and/or
-# modify it under the terms of the GNU General Public License
-# as published by the Free Software Foundation; either version 2
-# of the License, or (at your option) any later version.
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-# You should have received a copy of the GNU General Public License
-# along with this program; if not, write to the Free Software
-# Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
-# 02110-1301, USA.
-# ****************************************************************
-# Copyright (C) 2015 Salvador S. Agati <salvadoragati@gmail.com> *
-# #grant #2015/06983-1, São Paulo Research Foundation (FAPESP).  *
-# Opinions, assumptions and conclusions or recommendations       *
-# expressed in this material by Salvador Sergi Agati are his     *
-# responsibility and do not necessarily reflect the              *
-# views of FAPESP.                                               *
-# *****************************************************************
-# *******************************************************************
-# This driver is intended to be used with the Emerson Commander SK  *
-# order number SKBD200110 -  salvadoragati@gmail.com                *
-# start:15/06/2015 - last update: 07/10/2015                        *
-# ********************************************************************
+# SPDX-FileCopyrightText: 2015-present Salvador Sergi Agati <salvadoragati@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Modbus/TCP client for the Control Techniques (Emerson) Commander SK drive.
 
+Written for the SKBD200110 with an SM-Ethernet module (FAPESP grant
+2015/06983-1). Parameter ``mm.pp`` is holding register ``mm * 100 + pp - 1``
+(CTAN#293); values are 16-bit integers with implied decimals (600 is 60.0 Hz).
+"""
 
 import time
 
-from pymodbus.client.sync import ModbusTcpClient
+from pymodbus.client import ModbusTcpClient
+
+# Drive parameters compared with the config at start: config key -> parameter
+BASIC_PARAMETERS = {
+    "min_speed": "00.01",  # 0.1 Hz
+    "max_speed": "00.02",  # 0.1 Hz
+    "acc_rate": "00.03",  # 0.1 s/100 Hz
+    "dec_rate": "00.04",  # 0.1 s/100 Hz
+    "motor_rated_speed": "00.07",  # rpm; CTSoft's original value is 1800
+    "motor_rated_voltage": "00.08",  # V
+    "motor_power_factor": "00.09",  # 0.01; between 0.50 and 0.97
+    "ramp_mode": "00.30",  # 1: fast, no braking resistor
+    "dynamicVtoF": "00.32",  # keep off when used as a soft start to full speed
+    "voltage_mode_select": "00.41",  # 2: fixed boost
+    "low_freq_voltage_boost": "00.42",
+}
+
+# the values the drives were installed with (CTAN#293), as register values
+INSTALLED_PARAMETERS = {
+    "min_speed": 0,
+    "max_speed": 600,
+    "acc_rate": 50,
+    "dec_rate": 100,
+    "motor_rated_speed": 1625,
+    "motor_rated_voltage": 230,
+    "motor_power_factor": 82,
+    "ramp_mode": 1,
+    "dynamicVtoF": 1,
+    "voltage_mode_select": 2,
+    "low_freq_voltage_boost": 10,
+}
+
+PRESET_1 = "01.21"  # preset reference 1, 0.1 Hz
+OUTPUT_FREQUENCY = "05.01"  # signed, 0.1 Hz
+CONTROL_WORD = "06.42"
+CONTROL_WORD_ENABLE = "06.43"
+
+# control word values (Pr 06.42)
+CW_AUTO = 128
+CW_STOP = 129
+CW_FORWARD = 131
+CW_REVERSE = 137
 
 
-class SKDrv(ModbusTcpClient):
-    #initial variables setup - This setup is the original setup that was defined at the installation time.
-    #It is the same for both Commander SK drives.
-    # If you are planning to change these parameters, see Application Note CTAN#293
-    #At the moment, no chimera object added to this class. It must be checked if as a driver, it is needed.
-    # You have to have Pymodbus module previously installed to this driver work properly.
+class SKDrvError(Exception):
+    """The drive answered a request with a Modbus exception."""
 
-    ip = ''  #change to the corresponding ip number of your network installed commander SK
-    min_speed = 0  #Hz parm1
-    max_speed = 600  #Hz parm2
-    acc_rate = 50.  #s/100Hz parm3
-    dec_rate = 100.  #s/100 Hz parm4
-    motor_rated_speed = 1625  #rpm parm7 -attention: the ctsoft original parm is 1800 rpm
-    motor_rated_voltage = 230  #V parm 8
-    motor_power_factor = 82  # parm 9 it can be changed for the motor's nameplate value if it is known
-    #It is the motor cos() and 0.5<motor_power_factor<0.97.
-    ramp_mode = 1  #  parm 30 Standard Std (2) without dynamic braking resistor, If with this resistor, should set to 0 or
-    # Fast
-    dynamicVtoF = 1  # parm 32 - It should not be used when the drive is being used as a soft start to full speed. keep off
-    voltage_mode_select = 2  #parm 41  fixed boost mode(2)
-    low_freq_voltage_boost = 10  #parm 42  0.5< low_freq_voltage_boost<1
 
-    order_number = 'SKBD200110'
+class SKDrv:
+    order_number = "SKBD200110"
 
-    # config = {'min_speed': 0, 'max_speed': 600, 'acc_rate': 50, 'dec_rate': 100,
-    #               'motor_rated_speed': 1800,
-    #               'motor_rated_voltage': 230, 'motor_power_factor': 85, 'ramp_mode': 1, 'dynamicVtoF': 1,
-    #               'voltage_mode_select': 2,
-    #               'low_freq_voltage_boost': 10}
+    def __init__(self, host, port=502, unit_id=0, timeout=3.0):
+        self.host = host
+        self.port = port
+        self.unit_id = unit_id
+        self.client = ModbusTcpClient(host, port=port, timeout=timeout)
+
+    def connect(self):
+        return self.client.connect()
+
+    def close(self):
+        self.client.close()
 
     def get_order_number(self):
         return self.order_number
 
+    @staticmethod
+    def address(parm):
+        """Holding register of parameter ``"mm.pp"``."""
+        menu, number = parm.split(".")
+        return int(menu) * 100 + int(number) - 1
 
-    def read_parm(self, parm):
-        """
-        gets a string in the format 'xx.xx' and converts it to an mapped
-        commander sk address and returns its contents
-        """
+    def _checked(self, response, action, parm):
+        if response.isError():
+            raise SKDrvError(
+                f"Commander SK at {self.host} (unit {self.unit_id}): {action}"
+                f" parameter {parm} failed: {response}"
+            )
+        return response
 
-        parm_menu = parm.split('.')[0]
-        parm_parm = parm.split('.')[1]
-        address = int(parm_menu) * 100 + int(parm_parm) - 1
-        result = self.read_holding_registers(address, 1)
-        return result.registers[0]
+    def read_parm(self, parm, signed=False):
+        """Read parameter ``"mm.pp"`` as its raw register value."""
+        response = self.client.read_holding_registers(
+            self.address(parm), count=1, device_id=self.unit_id
+        )
+        value = self._checked(response, "reading", parm).registers[0]
+        if signed and value >= 0x8000:
+            value -= 0x10000
+        return value
 
     def write_parm(self, parm, value):
-        """
-        gets a string in the format 'xx.xx' and converts it to an mapped
-        commander sk address and writes the value to it
-        """
-        parm_menu = parm.split('.')[0]
-        parm_parm = parm.split('.')[1]
-        address = int(parm_menu) * 100 + int(parm_parm) - 1
-        rq = self.write_register(address, value)
-        result = self.read_holding_registers(address, 1)
-        if result.registers[0] == value:
-            return True
-        else:
-            return False
+        """Write parameter ``"mm.pp"``; True if it reads back the same."""
+        value = int(value)
+        response = self.client.write_register(
+            self.address(parm), value & 0xFFFF, device_id=self.unit_id
+        )
+        self._checked(response, "writing", parm)
+        return self.read_parm(parm, signed=value < 0) == value
 
     def get_ip(self):
-        ip = str(self.read_parm('15.10')) + '.' + str(self.read_parm('15.11')) + '.' + str(
-            self.read_parm('15.12')) + '.' + str(
-            self.read_parm('15.13'))
-        return ip
+        return ".".join(str(self.read_parm(f"15.{n}")) for n in (10, 11, 12, 13))
 
-
-    def check_basic(self):
-
-        parm_change = []
-
-        #check parm1
-        parm1 = self.read_parm('00.01')
-        min_speed = self.min_speed
-        if parm1 != min_speed:
-            parm_change.append('00.01:min_speed')
-
-        # check parm2
-        parm2 = self.read_parm("00.02")
-        max_speed = self.max_speed
-        if parm2 != max_speed:
-            parm_change.append('00.02:max_speed')
-
-        #check parm3
-        parm3 = self.read_parm("00.03")
-        acc_rate = self.acc_rate
-        if parm3 != acc_rate:
-            parm_change.append('00.03:acc_rate')
-
-        #check parm4
-        parm4 = self.read_parm("00.04")
-        dec_rate = self.dec_rate
-        if parm4 != dec_rate:
-            parm_change.append('00.04:dec_rate')
-
-        #check parm7
-        parm7 = self.read_parm("00.07")
-        motor_rated_speed = self.motor_rated_speed
-        if parm7 != motor_rated_speed:
-            parm_change.append('00.07:motor_rated_speed')
-
-        #check parm8
-        parm8 = self.read_parm("00.08")
-        motor_rated_voltage = self.motor_rated_voltage
-        if parm8 != motor_rated_voltage:
-            parm_change.append('00.08:motor_rated_voltage')
-
-        #check parm9
-        parm9 = self.read_parm("00.09")
-        motor_power_factor = self.motor_power_factor
-        if parm9 != motor_power_factor:
-            parm_change.append('00.09:motor_power_factor')
-
-        #check parm30
-        parm30 = self.read_parm("00.30")
-        ramp_mode = self.ramp_mode
-        if parm30 != ramp_mode:
-            parm_change.append('00.30:ramp_mode')
-
-        #check parm32
-        parm32 = self.read_parm("00.32")
-        dynamicVtoF = self.dynamicVtoF
-        if parm32 != dynamicVtoF:
-            parm_change.append('00.32:dynamicVtoF')
-
-        #check parm41
-        parm41 = self.read_parm("00.41")
-        voltage_mode_select = self.voltage_mode_select
-        if parm41 != voltage_mode_select:
-            parm_change.append('00.41:voltage_mode_select')
-
-        #check parm42
-        parm42 = self.read_parm("00.42")
-        low_freq_voltage_boost = self.low_freq_voltage_boost
-        if parm42 != low_freq_voltage_boost:
-            parm_change.append('00.42:low_freq_voltage_boost')
-
-        return parm_change
-
-
-    def setup(self):
+    def check_basic(self, expected):
         """
-        Defines some controller's presets and assures that the minimal remote control parameters are defined.
+        Compare the basic parameters with ``expected`` (config key -> value).
 
-        self.write_parm('01.21',10)#preset1= 10 Hz - adjust this to the desired nominal working speed
-        self.write_parm('01.15',1)#presets speed selector to 1
-        self.write_parm('01.14',3)#changes reference selector to preset
-        self.write_parm('06.40',0)#enables sequence latcher=off
-        self.write_parm('06.43',1)#enables control word
-
+        @return: "mm.pp:key" for every parameter that differs.
         """
+        changed = []
+        for key, parm in BASIC_PARAMETERS.items():
+            if self.read_parm(parm) != expected[key]:
+                changed.append(f"{parm}:{key}")
+        return changed
 
-        if self.write_parm('01.21', 10) and self.write_parm('01.15', 1) and self.write_parm('01.14',
-                                                                                            3) and self.write_parm(
-                '06.40', 0) and self.write_parm('06.43', 1):
-            return True
-
-        return False
-
+    def setup(self, preset=10):
+        """
+        Run from preset 1 under control-word command: preset 1 (Pr 01.21),
+        preset selector 1 (01.15), reference selector preset (01.14),
+        sequence latching off (06.40), control word enabled (06.43).
+        """
+        return (
+            self.write_parm(PRESET_1, preset)
+            and self.write_parm("01.15", 1)
+            and self.write_parm("01.14", 3)
+            and self.write_parm("06.40", 0)
+            and self.write_parm(CONTROL_WORD_ENABLE, 1)
+        )
 
     def check_rotation(self):
-
-        """
-        reads the motor rotation in rpm
-        """
-
-        rotation = self.read_parm('05.01')  # motor speed in Hz
-        return rotation
-
-
+        """Output frequency (Pr 05.01), signed, in 0.1 Hz."""
+        return self.read_parm(OUTPUT_FREQUENCY, signed=True)
 
     def forward(self):
-        """
-        runs the motor fan forward
-        """
-
-        if self.write_parm('06.42', 131):  # run forward
-            return True
-
-        return False
-
+        return self.write_parm(CONTROL_WORD, CW_FORWARD)
 
     def stop(self):
-        """
-        stops de motor fan
-        """
-        if self.write_parm('06.42', 129):  # stop
-            return True
-
-        return False
+        return self.write_parm(CONTROL_WORD, CW_STOP)
 
     def reverse(self):
-        """
-        runs reverse the motor fan
-
-        """
-        if self.write_parm('06.42', 137):  # run reverse
-            return True
-
-        return False
-
+        return self.write_parm(CONTROL_WORD, CW_REVERSE)
 
     def reset(self):
-        """
-        remotely resets the controller
-        """
-        if self.write_parm('10.33', 1):  # drive reset
-            time.sleep(1)  # necessary delay to force logical reset level high during 1 second
-            if self.write_parm('10.33', 0):
-                return True
-            else:
-                return False
-
-        return False
-
-    def enableCW(self):
-        """
-        enables Control Word usage
-        """
-        if not self.write_parm('06.43', 1):  # enables CW
+        """Drive reset (Pr 10.33): high for one second, then low."""
+        if not self.write_parm("10.33", 1):
             return False
-        if not self.write_parm('06.42', 128):  # mantains it in auto mode
-            return False
+        time.sleep(1)
+        return self.write_parm("10.33", 0)
 
-        return True
+    def enable_cw(self):
+        """Enable the control word and leave it in auto."""
+        return self.write_parm(CONTROL_WORD_ENABLE, 1) and self.write_parm(
+            CONTROL_WORD, CW_AUTO
+        )
 
-
-    def disableCW(self):
-        """
-        disables Control Word usage
-        """
-        if not self.write_parm('06.42', 129):  # stops the motor fan
-            return False
-        if not self.write_parm('06.42', 128):  # mantain its in auto
-            return False
-        if not self.write_parm('06.43', 0):  # disables CW
-            return False
-
-        return True
-
+    def disable_cw(self):
+        """Stop the fan, then disable the control word."""
+        return (
+            self.write_parm(CONTROL_WORD, CW_STOP)
+            and self.write_parm(CONTROL_WORD, CW_AUTO)
+            and self.write_parm(CONTROL_WORD_ENABLE, 0)
+        )
 
     def save(self):
-        """
-        saves the data and resets the controller
-        :return:
-        """
-        if self.write_parm('11.00', 1000):  # saves the data
-            if self.reset():  # resets the drive
-                return True
-            else:
-                return False
-
-        return False
-
-    def getConfigPars(self):
-        return self.__config__.keys()
-
-    # def __getattr__(self, item):
-    #     return self.__config__[item]
-    #
-    # def __setattr__(self, key, value):
-    #     self.__config__[key] = value
+        """Save the parameters (1000 to Pr 11.00), then reset the drive."""
+        return self.write_parm("11.00", 1000) and self.reset()

@@ -1,92 +1,139 @@
-# This is an example of an simple instrument.
+# SPDX-FileCopyrightText: 2015-present William Schoenell <wschoenell@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""A fan driven by a Control Techniques Commander SK drive over Modbus/TCP."""
 
+from chimera.core.exceptions import ChimeraException
+from chimera.core.lock import lock
 from chimera.instruments.fan import FanBase
-from chimera.interfaces.fan import FanControllabeSpeed, FanControllabeDirection, FanDirection
-from skdrv.skdrv import SKDrv
+from chimera.interfaces.fan import (
+    FanControllableDirection,
+    FanControllableSpeed,
+    FanDirection,
+)
+from pymodbus.exceptions import ModbusException
+
+from chimera_commandersk.instruments.skdrv.skdrv import (
+    BASIC_PARAMETERS,
+    INSTALLED_PARAMETERS,
+    PRESET_1,
+    SKDrv,
+    SKDrvError,
+)
+
+# drive frequencies are integers in 0.1 Hz
+HZ = 10.0
 
 
-class CSKFan(FanBase, FanControllabeSpeed, FanControllabeDirection):
-    __config__ = {'sk_host': '127.0.0.1',
-                  'min_speed': 0,
-                  'max_speed': 600,
-                  'acc_rate': 50,
-                  'dec_rate': 100,
-                  'motor_rated_speed': 1625,
-                  'motor_rated_voltage': 230,
-                  'motor_power_factor': 82,
-                  'ramp_mode': 1,
-                  'dynamicVtoF': 1,
-                  'voltage_mode_select': 2,
-                  'low_freq_voltage_boost': 10}
+class CSKFan(FanBase, FanControllableSpeed, FanControllableDirection):
+    __config__ = {
+        "sk_host": None,  # address of the drive's SM-Ethernet module (or "device")
+        "sk_port": 502,
+        "unit_id": 0,  # Modbus unit id; pymodbus 1.x and 2.x sent 0
+        "timeout": 3.0,  # seconds per Modbus request
+        "preset_speed": 10,  # Pr 01.21 written at start, 0.1 Hz
+        # drive parameters compared at start (Pr 00.01-00.42), as register values
+        **INSTALLED_PARAMETERS,
+    }
 
     def __init__(self):
-
-        FanBase.__init__(self)
-
+        super().__init__()
         self.direction = FanDirection.FORWARD
-
-        self.sk = SKDrv()
+        self.sk = None
+        self._ready = False
 
     def __start__(self):
-
-        self.log.debug('Configuring fan...')
-
-        self.sk.min_speed = self['min_speed']
-        self.sk.max_speed = self['min_speed']
-        self.sk.acc_rate = self['min_speed']
-        self.sk.dec_rate = self['min_speed']
-        self.sk.motor_rated_speed = self['min_speed']
-        self.sk.motor_rated_voltage = self['motor_rated_voltage']
-        self.sk.motor_power_factor = self['motor_power_factor']
-        self.sk.ramp_mode = self['ramp_mode']
-        self.sk.dynamicVtoF = self['dynamicVtoF']
-        self.sk.voltage_mode_select = self['voltage_mode_select']
-        self.sk.low_freq_voltage_boost = self['low_freq_voltage_boost']
-
-        self.log.debug('Connecting to Commander SK @ %s...' % self["sk_host"])
-        self.sk.host = self["sk_host"]
-        self.sk.connect()
-        self.sk.check_basic()
-        self.sk.setup()
-
+        host = self["device"] or self["sk_host"]
+        if not host:
+            raise ChimeraException(
+                "sk_host is not set: give the address of the Commander SK drive"
+            )
+        self.sk = SKDrv(
+            host,
+            port=self["sk_port"],
+            unit_id=self["unit_id"],
+            timeout=self["timeout"],
+        )
+        try:
+            self._prepare()
+        except (ModbusException, SKDrvError) as e:
+            # not fatal: the next command retries
+            self.log.error(f"Commander SK at {host} not configured: {e}")
         return True
 
-    def getRotation(self):
-        return self.sk.check_rotation()
+    def __stop__(self):
+        if self.sk is not None:
+            self.sk.close()
 
-    def setRotation(self, freq):
+    def _prepare(self):
+        """Check the basic parameters and put the drive under control word."""
+        self.log.debug(f"Configuring Commander SK at {self.sk.host}...")
+        expected = {key: self[key] for key in BASIC_PARAMETERS}
+        changed = self.sk.check_basic(expected)
+        if changed:
+            self.log.warning(
+                f"Commander SK at {self.sk.host}: parameters differ from the"
+                f" config: {', '.join(changed)}"
+            )
+        if not self.sk.setup(self["preset_speed"]):
+            raise SKDrvError(f"Commander SK at {self.sk.host}: setup did not read back")
+        self._ready = True
+
+    def _command(self, method):
+        if not self._ready:
+            self._prepare()
+        return method()
+
+    def get_rotation(self):
+        """Output frequency in Hz; negative when running in reverse."""
+        return self.sk.check_rotation() / HZ
+
+    @lock
+    def set_rotation(self, freq):
         """
-        Set the rotation frequency in Hz.
+        Set the rotation frequency (preset 1, Pr 01.21) in Hz.
 
         @param freq: Frequency in Hz
         @type  freq: float
         """
-        self.sk.write_parm('01.21', int(freq))
+        min_speed, max_speed = self.get_range()
+        if not min_speed <= freq <= max_speed:
+            raise ValueError(
+                f"Fan speed must be between {min_speed:.1f} and {max_speed:.1f} Hz."
+                f" Got {freq:.1f}."
+            )
+        return self._command(lambda: self.sk.write_parm(PRESET_1, round(freq * HZ)))
 
-    def getDirection(self):
+    def get_range(self):
+        return self["min_speed"] / HZ, self["max_speed"] / HZ
+
+    def get_direction(self):
         return self.direction
 
-    def setDirection(self, direction):
+    def set_direction(self, direction):
         if direction in FanDirection:
-            self.direction = direction
+            self.direction = FanDirection(direction)
         else:
-            self.log.warning("Value %s not a valid fan direction. Should be one of %s. Leaving unchanged." % (direction,
-                                                                                                              ['%s' % d
-                                                                                                               for d in
-                                                                                                               FanDirection]))
+            self.log.warning(
+                f"Value {direction} not a valid fan direction. Should be one of"
+                f" {[str(d) for d in FanDirection]}. Leaving unchanged."
+            )
 
-    def switchOn(self):
+    @lock
+    def switch_on(self):
         if self.direction == FanDirection.FORWARD:
-            return self.sk.forward()
-        elif self.direction == FanDirection.REVERSE:
-            return self.sk.reverse()
+            ok = self._command(self.sk.forward)
         else:
-            raise IOError("Unrecognized fan direction (%s)." % self.direction)
+            ok = self._command(self.sk.reverse)
+        if ok:
+            self.switched_on()
+        return ok
 
-    def switchOff(self):
-        return self.sk.stop()
+    @lock
+    def switch_off(self):
+        ok = self._command(self.sk.stop)
+        if ok:
+            self.switched_off()
+        return ok
 
-    def isSwitchedOn(self):
-        return self.getRotation() > 0
-
-        # TODO: def status(self):
+    def is_switched_on(self):
+        return self.sk.check_rotation() != 0
